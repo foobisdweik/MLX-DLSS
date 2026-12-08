@@ -19,6 +19,32 @@ final class NativeHDRProcessorTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(values(result.proxy).allSatisfy { (0...1).contains($0) })
   }
 
+  func testBypassWithoutSuperResolutionHasNoUpscaledView() async throws {
+    let processor = try NativeHDRProcessor(configuration: .init(strength: 0))
+    let result = try await processor.process(try frame(index: 0))
+    XCTAssertNil(result.upscaled)
+    XCTAssertTrue(result.output === result.enhanced)
+    XCTAssertEqual(result.timings.superResolutionSeconds, 0)
+  }
+
+  func testRealSuperResolutionDoublesOutputWhenConfigured() async throws {
+    guard let path = ProcessInfo.processInfo.environment["MLXDLSS_VSR_WEIGHTS"] else {
+      throw XCTSkip("Set MLXDLSS_VSR_WEIGHTS to vsr.safetensors")
+    }
+    let processor = try NativeHDRProcessor(configuration: .init(strength: 0,
+      superResolutionWeights: URL(fileURLWithPath: path)))
+    let source = try frame(index: 0)
+    let result = try await processor.process(source)
+    let upscaled = try XCTUnwrap(result.upscaled)
+    XCTAssertTrue(result.output === upscaled)
+    XCTAssertEqual(upscaled.width, 192)
+    XCTAssertEqual(upscaled.height, 128)
+    XCTAssertTrue(result.enhanced === source.original)
+    XCTAssertTrue(values(upscaled).allSatisfy(\.isFinite))
+    XCTAssertGreaterThan(values(upscaled).max()!, 203)
+    XCTAssertGreaterThan(result.timings.superResolutionSeconds, 0)
+  }
+
   func testRealTinyModelSequencePreservesHDRAndResetsGeneration() async throws {
     guard let path = ProcessInfo.processInfo.environment["MLXDLSS_NEURAL_RENDERING_PACKAGE"] else {
       throw XCTSkip("Set MLXDLSS_NEURAL_RENDERING_PACKAGE to validate the real model")
