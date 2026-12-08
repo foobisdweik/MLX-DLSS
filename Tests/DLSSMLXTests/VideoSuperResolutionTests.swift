@@ -102,6 +102,7 @@ final class VideoSuperResolutionTests: XCTestCase {
     XCTAssertEqual(result.width, w*2)
     XCTAssertEqual(result.height, h*2)
     XCTAssertTrue(isFinite(result.array).all().item(Bool.self))
+    XCTAssertGreaterThanOrEqual(result.array.min().item(Float.self), 0)
     XCTAssertGreaterThan(result.array.max().item(Float.self), 500)
     print("hdr-vsr 256x144->512x288 first-call wall=\(elapsed)")
   }

@@ -33,7 +33,9 @@ public final class MLXHDRSuperResolver: @unchecked Sendable {
     let baseline = contiguous(try model.baseline(proxy))
     // Bicubic overshoot beside highlights can go below zero, which is not light.
     let original = contiguous(maximum(cubic(frame.array), MLXArray(Float(0))))
-    return MLXVideoFrame(codec.resolve(proxy: baseline, model: upscaled, original: original,
-      configuration: color))
+    // The transferred VSR residual can undershoot below zero beside edges.
+    // Negative nits are ringing, not out-of-gamut colour, so they are clipped.
+    let resolved = codec.resolve(proxy: baseline, model: upscaled, original: original, configuration: color)
+    return MLXVideoFrame(maximum(resolved, MLXArray(Float(0))))
   }
 }
