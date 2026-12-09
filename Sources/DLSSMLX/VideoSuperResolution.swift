@@ -94,21 +94,8 @@ public final class VideoSuperResolver {
   /// Values are clamped and rounded to RGB8 before inference. Padding repeats
   /// border pixels to a multiple of 32 and is removed from the result.
   public func upscale(_ rgb: MLXArray) throws -> MLXArray {
-    guard rgb.ndim == 4, rgb.dim(0) > 0, rgb.dim(1) > 0, rgb.dim(2) > 0, rgb.dim(3) == 3,
-      rgb.dtype == .float16 || rgb.dtype == .float32
-    else { throw Error(description: "VSR expects nonempty [N,H,W,3] floating-point RGB") }
-    let n = rgb.dim(0), originalH = rgb.dim(1), originalW = rgb.dim(2)
-    let h = (originalH + 31) / 32 * 32, w = (originalW + 31) / 32 * 32
-    let quantized = round(clip(rgb.asType(.float32), min: 0, max: 1) * 255) / 255
-    var base = ((quantized - 0.5) * 2).asType(.float16)
-    if h > originalH {
-      let edge = base[0..., (originalH-1)..<originalH, 0..., 0...]
-      base = concatenated([base, broadcast(edge, to: [n,h-originalH,originalW,3])], axis: 1)
-    }
-    if w > originalW {
-      let edge = base[0..., 0..., (originalW-1)..<originalW, 0...]
-      base = concatenated([base, broadcast(edge, to: [n,h,w-originalW,3])], axis: 2)
-    }
+    let (base, originalH, originalW) = try quantizedBase(rgb)
+    let n = base.dim(0), h = base.dim(1), w = base.dim(2)
     let rgba = concatenated([base, zeros([n,h,w,1], dtype: .float16)], axis: 3)
     var x = rgba.reshaped(n,h/2,2,w/2,2,4).transposed(0,1,3,2,4,5).reshaped(n,h/2,w/2,16)
     var skips: [MLXArray] = []
@@ -127,10 +114,42 @@ public final class VideoSuperResolver {
     // The bounded output head is significant on highlights and sharp edges.
     x = tanh(x.asType(.float32)).asType(.float16)
     let residual = x.reshaped(n,h/2,w/2,3,4,4).transposed(0,1,4,2,5,3).reshaped(n,h*2,w*2,3)
-    let image = cubic(base.asType(.float32))
-    let output = clip((image + residual.asType(.float32)) * 0.5 + 0.5, min: 0, max: 1)
-      .asType(.float16).asType(.float32)
-    return (floor(output * 255) / 255)[0..., 0..<(originalH*2), 0..<(originalW*2), 0...]
+    return compose(base: base, residual: residual.asType(.float32), height: originalH, width: originalW)
+  }
+
+  /// The `upscale` result with a zero network residual: the bicubic image that
+  /// VSR adds its residual to, with the same input and output quantization.
+  /// `upscale(x) - baseline(x)` is therefore exactly the network's contribution.
+  public func baseline(_ rgb: MLXArray) throws -> MLXArray {
+    let (base, originalH, originalW) = try quantizedBase(rgb)
+    return compose(base: base, residual: nil, height: originalH, width: originalW)
+  }
+
+  /// RGB8-quantized input in [-1,1], edge-padded to a multiple of 32.
+  private func quantizedBase(_ rgb: MLXArray) throws -> (MLXArray, Int, Int) {
+    guard rgb.ndim == 4, rgb.dim(0) > 0, rgb.dim(1) > 0, rgb.dim(2) > 0, rgb.dim(3) == 3,
+      rgb.dtype == .float16 || rgb.dtype == .float32
+    else { throw Error(description: "VSR expects nonempty [N,H,W,3] floating-point RGB") }
+    let n = rgb.dim(0), originalH = rgb.dim(1), originalW = rgb.dim(2)
+    let h = (originalH + 31) / 32 * 32, w = (originalW + 31) / 32 * 32
+    let quantized = round(clip(rgb.asType(.float32), min: 0, max: 1) * 255) / 255
+    var base = ((quantized - 0.5) * 2).asType(.float16)
+    if h > originalH {
+      let edge = base[0..., (originalH-1)..<originalH, 0..., 0...]
+      base = concatenated([base, broadcast(edge, to: [n,h-originalH,originalW,3])], axis: 1)
+    }
+    if w > originalW {
+      let edge = base[0..., 0..., (originalW-1)..<originalW, 0...]
+      base = concatenated([base, broadcast(edge, to: [n,h,w-originalW,3])], axis: 2)
+    }
+    return (base, originalH, originalW)
+  }
+
+  private func compose(base: MLXArray, residual: MLXArray?, height: Int, width: Int) -> MLXArray {
+    var image = cubic(base.asType(.float32))
+    if let residual { image = image + residual }
+    let output = clip(image * 0.5 + 0.5, min: 0, max: 1).asType(.float16).asType(.float32)
+    return (floor(output * 255) / 255)[0..., 0..<(height*2), 0..<(width*2), 0...]
   }
 }
 

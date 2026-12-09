@@ -14,11 +14,15 @@ public struct NativeHDRProcessingConfiguration: Sendable {
   public var motion: MediaMotion
   public var precision: MLXComputePrecision
   public var sceneCutThreshold: Float
+  /// RTX VSR 1.8.2 weights. When set, every output is upscaled 2x after enhancement.
+  public var superResolutionWeights: URL?
   public init(modelURL: URL? = nil, processingWidth: Int? = nil, processingHeight: Int? = nil,
     strength: Float = 1, colorStrength: Float = 1, maximumLuminanceRatio: Float = 2,
     temporal: Bool = true, motion: MediaMotion = .automatic,
-    precision: MLXComputePrecision = .float16, sceneCutThreshold: Float = 0.3) {
+    precision: MLXComputePrecision = .float16, sceneCutThreshold: Float = 0.3,
+    superResolutionWeights: URL? = nil) {
     self.modelURL = modelURL; self.processingWidth = processingWidth; self.processingHeight = processingHeight
+    self.superResolutionWeights = superResolutionWeights
     self.strength = strength; self.colorStrength = colorStrength; self.maximumLuminanceRatio = maximumLuminanceRatio
     self.temporal = temporal; self.motion = motion; self.precision = precision; self.sceneCutThreshold = sceneCutThreshold
   }
@@ -38,21 +42,26 @@ public struct NativeHDRStageTimings: Sendable {
   public var motionSeconds: Double = 0
   public var inferenceSeconds: Double = 0
   public var reconstructionSeconds: Double = 0
+  public var superResolutionSeconds: Double = 0
 }
 
 /// Every view refers to one retained source frame and exact rational timestamp.
-/// Original, identity and enhanced are linear BT.2020 nits; proxy is bounded sRGB.
+/// Original, identity, enhanced and upscaled are linear BT.2020 nits; proxy is bounded sRGB.
+/// `upscaled` is 2x the source size and exists only when super resolution is configured.
 /// Display mapping belongs to the presenter and must run once after this result.
 public struct NativeHDRProcessedFrame: Sendable {
   public let source: MLXHDRFrame
   public let proxy: MLXVideoFrame
   public let identity: MLXVideoFrame
   public let enhanced: MLXVideoFrame
+  public let upscaled: MLXVideoFrame?
   public let usedModel: Bool
   public let historyReset: Bool
   public let timings: NativeHDRStageTimings
   public var original: MLXVideoFrame { source.original }
   public var metadata: MLXHDRFrameMetadata { source.metadata }
+  /// The frame to present: upscaled when super resolution ran, otherwise enhanced.
+  public var output: MLXVideoFrame { upscaled ?? enhanced }
 }
 
 /// Persistent model and motion resources surrounding an SDR-only neural proxy.
@@ -61,6 +70,7 @@ public struct NativeHDRProcessedFrame: Sendable {
 public actor NativeHDRProcessor {
   private var configuration: NativeHDRProcessingConfiguration
   private let renderer: MLXNeuralRenderingDeviceTemporalBackend?
+  private let superResolver: MLXHDRSuperResolver?
   private let codec = MLXNeuralRenderingDisplayCodec()
   private var flow: NativeOpticalFlow?
   private var previous: MLXHDRFrameMetadata?
@@ -73,6 +83,7 @@ public actor NativeHDRProcessor {
     self.configuration = configuration
     renderer = try configuration.modelURL.map { try MLXNeuralRenderingDeviceTemporalBackend(
       packageURL: $0, executionMode: .metalFused, computePrecision: configuration.precision) }
+    superResolver = try configuration.superResolutionWeights.map { try MLXHDRSuperResolver(weightsURL: $0) }
   }
 
   /// Strength changes preserve temporal inputs. Processing-size changes reset
@@ -183,10 +194,18 @@ public actor NativeHDRProcessor {
       await renderer?.reset(sequenceID: nil)
       flow = nil
     }
+    var upscaled: MLXVideoFrame?
+    if let superResolver {
+      try Task.checkCancellation()
+      stage = .now
+      upscaled = try superResolver.upscale(enhanced, referenceWhiteNits: metadata.color.referenceWhiteNits,
+        maximumLuminanceRatio: configuration.maximumLuminanceRatio)
+      timings.superResolutionSeconds = seconds(since: stage)
+    }
     try Task.checkCancellation()
     previous = configuration.strength == 0 ? nil : metadata
     dimensions = (width, height)
-    return NativeHDRProcessedFrame(source: frame, proxy: proxy, identity: identity, enhanced: enhanced,
+    return NativeHDRProcessedFrame(source: frame, proxy: proxy, identity: identity, enhanced: enhanced, upscaled: upscaled,
       usedModel: renderer != nil && configuration.strength > 0, historyReset: resetHistory || sceneCut, timings: timings)
   }
 }
